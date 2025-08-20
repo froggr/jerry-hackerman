@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -17,7 +19,8 @@ import (
 type App struct {
 	// UI components
 	viewport viewport.Model
-	input    textinput.Model
+	input    textarea.Model
+	renderer *glamour.TermRenderer
 	ready    bool
 
 	// State
@@ -68,18 +71,35 @@ type Message struct {
 func newApp(config Config) *App {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Setup text input
-	ti := textinput.New()
-	ti.Placeholder = "Type your message..."
-	ti.Focus()
-	ti.CharLimit = 1000
-	ti.Width = 50
+	// Setup textarea input
+	ta := textarea.New()
+	ta.Placeholder = "Type your message... (Enter to send, Ctrl+Enter for new line)"
+	ta.Focus()
+	ta.CharLimit = 2000
+	ta.SetWidth(50)
+	ta.SetHeight(3)
+	ta.ShowLineNumbers = false
+	
+	// Configure key bindings - remove Enter from textarea's default bindings
+	ta.KeyMap.InsertNewline.SetKeys("ctrl+enter")
+	// We'll handle "enter" in our Update function for sending
+
+	// Create glamour renderer for markdown
+	renderer, err := glamour.NewTermRenderer(
+		glamour.WithAutoStyle(),
+		glamour.WithWordWrap(80),
+	)
+	if err != nil {
+		// Fallback if glamour fails
+		renderer = nil
+	}
 
 	// Create LLM client
 	llmClient := NewStreamingLLMClient(config.Provider, config.Model, config.BaseURL, config.APIKey)
 
 	app := &App{
-		input:            ti,
+		input:            ta,
+		renderer:         renderer,
 		messages:         []Message{},
 		conversation:     []OpenAIMessage{},
 		currentMode:      ModeConvo,
@@ -102,7 +122,7 @@ func newApp(config Config) *App {
 // Init initializes the application
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
-		textinput.Blink,
+		textarea.Blink,
 		a.listenForToolCalls(),
 		a.listenForToolResults(),
 	)
@@ -117,17 +137,33 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.width = msg.Width
 		a.height = msg.Height
 
-		// Setup viewport
+		// Setup viewport with careful height calculation
+		// Need space for: textarea (3 lines + 2 border) + status bar (1) = 6 lines minimum
+		inputHeight := 5  // textarea height + borders
+		statusHeight := 1 // status bar
+		viewportHeight := a.height - inputHeight - statusHeight - 1 // -1 for spacing
+		
+		// Ensure minimum viable height
+		if viewportHeight < 5 {
+			viewportHeight = 5
+		}
+		
+		// Ensure viewport width accounts for any padding but doesn't go negative
+		viewportWidth := a.width
+		if viewportWidth < 10 {
+			viewportWidth = 10
+		}
+		
 		if !a.ready {
-			a.viewport = viewport.New(a.width, a.height-4) // Leave space for input and status
+			a.viewport = viewport.New(viewportWidth, viewportHeight)
 			a.ready = true
 		} else {
-			a.viewport.Width = a.width
-			a.viewport.Height = a.height - 4
+			a.viewport.Width = viewportWidth
+			a.viewport.Height = viewportHeight
 		}
 
-		// Update input width
-		a.input.Width = a.width - 4
+		// Update textarea width
+		a.input.SetWidth(a.width - 4)
 		a.updateViewport()
 
 	case tea.KeyMsg:
@@ -237,24 +273,24 @@ func (a *App) View() string {
 		return "Loading..."
 	}
 
-	// Chat area
+	// Chat area - no extra borders to avoid layout issues
 	chatArea := a.viewport.View()
 
-	// Input area
-	inputArea := lipgloss.NewStyle().
+	// Input area with simple border
+	inputStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#874BFD")).
-		Padding(0, 1).
-		Render(a.input.View())
+		BorderForeground(lipgloss.Color("#00FF41")).
+		Padding(0, 1)
+	
+	inputArea := inputStyle.Render(a.input.View())
 
 	// Status bar
 	statusBar := a.renderStatusBar()
 
-	// Combine all areas
+	// Combine all areas - simpler layout
 	return lipgloss.JoinVertical(
 		lipgloss.Left,
 		chatArea,
-		"",
 		inputArea,
 		statusBar,
 	)
@@ -333,6 +369,7 @@ func (a *App) handleStreamChunk(msg StreamChunkMsg) {
 		if len(a.messages) > 0 {
 			lastMsg := &a.messages[len(a.messages)-1]
 			if lastMsg.Role == "assistant" && lastMsg.Streaming {
+				// DON'T sanitize streaming chunks - preserve spaces!
 				// Replace "thinking..." with actual content on first chunk
 				if lastMsg.Content == "thinking..." {
 					lastMsg.Content = content
@@ -381,6 +418,99 @@ func (a *App) handleStreamComplete(msg StreamCompleteMsg) {
 	a.updateViewport()
 }
 
+// Global regex patterns for ANSI sequence removal
+var (
+	ansiPattern = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	oscPattern  = regexp.MustCompile(`\x1b\][0-9]*;[^\\]*\\`)
+)
+
+// sanitizeContent removes ANSI escape sequences and control characters
+func (a *App) sanitizeContent(content string) string {
+	// Remove ANSI escape sequences (CSI sequences)
+	content = ansiPattern.ReplaceAllString(content, "")
+	
+	// Remove OSC sequences (like the rgb color codes we're seeing)
+	content = oscPattern.ReplaceAllString(content, "")
+	
+	// Remove common control characters
+	content = strings.ReplaceAll(content, "\x07", "") // Bell character
+	content = strings.ReplaceAll(content, "\x08", "") // Backspace  
+	content = strings.ReplaceAll(content, "\x1b", "") // Escape character
+	content = strings.ReplaceAll(content, "\r", "")   // Carriage return
+	
+	// Remove any remaining control characters (0x00-0x1F except tab, newline)
+	var cleaned strings.Builder
+	for _, r := range content {
+		if r >= 32 || r == '\t' || r == '\n' {
+			cleaned.WriteRune(r)
+		}
+	}
+	
+	return strings.TrimSpace(cleaned.String())
+}
+
+// renderMarkdown renders content (temporarily disabled glamour for debugging)
+func (a *App) renderMarkdown(content string) string {
+	// Sanitize content first
+	content = a.sanitizeContent(content)
+	
+	// TEMPORARILY DISABLE GLAMOUR - it might be causing ANSI pollution
+	// TODO: Re-enable once basic functionality works
+	/*
+	if a.renderer != nil {
+		// Update word wrap based on current viewport width
+		if a.ready && a.viewport.Width > 0 {
+			a.renderer, _ = glamour.NewTermRenderer(
+				glamour.WithAutoStyle(),
+				glamour.WithWordWrap(a.viewport.Width-4), // Account for padding
+			)
+		}
+		
+		rendered, err := a.renderer.Render(content)
+		if err == nil {
+			return strings.TrimSpace(rendered)
+		}
+	}
+	*/
+	
+	// Simple word wrapping without glamour
+	return a.wrapText(content, a.viewport.Width)
+}
+
+// wrapText provides simple word wrapping
+func (a *App) wrapText(text string, width int) string {
+	if width <= 0 {
+		width = 80 // Default width
+	}
+	
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return text
+	}
+	
+	var lines []string
+	var currentLine strings.Builder
+	
+	for _, word := range words {
+		// If adding this word would exceed width, start new line
+		if currentLine.Len() > 0 && currentLine.Len()+len(word)+1 > width {
+			lines = append(lines, currentLine.String())
+			currentLine.Reset()
+		}
+		
+		if currentLine.Len() > 0 {
+			currentLine.WriteString(" ")
+		}
+		currentLine.WriteString(word)
+	}
+	
+	if currentLine.Len() > 0 {
+		lines = append(lines, currentLine.String())
+	}
+	
+	return strings.Join(lines, "\n")
+}
+
 // updateViewport updates the viewport content
 func (a *App) updateViewport() {
 	if !a.ready {
@@ -390,19 +520,21 @@ func (a *App) updateViewport() {
 	var content []string
 	for _, msg := range a.messages {
 		if msg.Role == "user" {
-			// User message styling
+			// User message styling - always sanitize
+			userContent := a.sanitizeContent(msg.Content)
 			styled := lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#00FFFF")).
 				Bold(true).
 				PaddingLeft(1).
-				Render("► " + msg.Content)
+				Render("► " + userContent)
 			content = append(content, styled)
 		} else if msg.Role == "system" {
-			// System/Tool message styling
+			// System/Tool message styling - always sanitize
+			systemContent := a.sanitizeContent(msg.Content)
 			styled := lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#FFD700")).
 				PaddingLeft(1).
-				Render(msg.Content)
+				Render(systemContent)
 			content = append(content, styled)
 		} else {
 			// Assistant message styling
@@ -411,10 +543,20 @@ func (a *App) updateViewport() {
 				prefix = "🤖 JERRY: " + "▌" // Show cursor when streaming
 			}
 			
+			// Process assistant messages
+			var messageContent string
+			if !msg.Streaming && msg.Content != "thinking..." {
+				// For completed messages, use renderMarkdown (which includes sanitization)
+				messageContent = a.renderMarkdown(msg.Content)
+			} else {
+				// For streaming messages, sanitize but preserve real-time content
+				messageContent = a.sanitizeContent(msg.Content)
+			}
+			
 			styled := lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#00FF41")).
 				PaddingLeft(1).
-				Render(prefix + msg.Content)
+				Render(prefix + messageContent)
 			content = append(content, styled)
 		}
 		content = append(content, "") // Add spacing
@@ -481,7 +623,16 @@ func (a *App) renderStatusBar() string {
 		tokenStyle.Render(fmt.Sprintf("TOKENS: %s", tokenDisplay)),
 	}
 
-	return lipgloss.JoinHorizontal(lipgloss.Left, statusItems...)
+	// Create a full-width status bar with dark background
+	statusContent := lipgloss.JoinHorizontal(lipgloss.Left, statusItems...)
+	
+	// Fill the remaining width with dark background
+	statusBarStyle := lipgloss.NewStyle().
+		Background(lipgloss.Color("#111111")).
+		Width(a.width).
+		Align(lipgloss.Left)
+		
+	return statusBarStyle.Render(statusContent)
 }
 
 // getSystemPrompt returns system prompt based on current mode
