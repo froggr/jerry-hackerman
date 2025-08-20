@@ -33,6 +33,13 @@ type App struct {
 	
 	// Conversation protection
 	conversationMutex sync.Mutex
+	
+	// UI message protection
+	messagesMutex sync.Mutex
+	
+	// Chunk ordering
+	chunkBuffer    map[int]string // Buffer chunks by sequence number
+	nextSequence   int            // Next expected sequence number
 
 	// LLM client
 	llmClient *StreamingLLMClient
@@ -82,6 +89,8 @@ func newApp(config Config) *App {
 		ctx:              ctx,
 		cancel:           cancel,
 		pendingToolCalls: make(map[string]*OpenAIToolCall),
+		chunkBuffer:      make(map[int]string),
+		nextSequence:     0,
 	}
 
 	// Add welcome message
@@ -192,6 +201,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Streaming: true,
 			})
 			a.streaming = true
+			// Reset chunk ordering for new stream
+			a.chunkBuffer = make(map[int]string)
+			a.nextSequence = 0
 			a.updateViewport()
 			
 			// Continue streaming with the clean conversation history
@@ -268,6 +280,9 @@ Type /help for commands or just start chatting!`
 
 // sendMessage sends a message to the LLM
 func (a *App) sendMessage(content string) {
+	a.messagesMutex.Lock()
+	defer a.messagesMutex.Unlock()
+	
 	// Add user message to UI
 	a.messages = append(a.messages, Message{
 		Role:    "user", 
@@ -289,28 +304,54 @@ func (a *App) sendMessage(content string) {
 	})
 
 	a.streaming = true
+	// Reset chunk ordering for new stream
+	a.chunkBuffer = make(map[int]string)
+	a.nextSequence = 0
 	a.updateViewport()
 }
 
-// handleStreamChunk handles incoming stream chunks
+// handleStreamChunk handles incoming stream chunks with proper ordering
 func (a *App) handleStreamChunk(msg StreamChunkMsg) {
-	if len(a.messages) > 0 {
-		lastMsg := &a.messages[len(a.messages)-1]
-		if lastMsg.Role == "assistant" && lastMsg.Streaming {
-			// Replace "thinking..." with actual content on first chunk
-			if lastMsg.Content == "thinking..." {
-				lastMsg.Content = msg.Content
-				lastMsg.UIOnly = false // Now it's real content, not just UI
-			} else {
-				lastMsg.Content += msg.Content
+	a.messagesMutex.Lock()
+	defer a.messagesMutex.Unlock()
+	
+	// Buffer the chunk
+	a.chunkBuffer[msg.Sequence] = msg.Content
+	
+	// Process chunks in order
+	for {
+		content, exists := a.chunkBuffer[a.nextSequence]
+		if !exists {
+			break // Wait for the next expected chunk
+		}
+		
+		// Remove processed chunk from buffer
+		delete(a.chunkBuffer, a.nextSequence)
+		a.nextSequence++
+		
+		// Add content to the current streaming message
+		if len(a.messages) > 0 {
+			lastMsg := &a.messages[len(a.messages)-1]
+			if lastMsg.Role == "assistant" && lastMsg.Streaming {
+				// Replace "thinking..." with actual content on first chunk
+				if lastMsg.Content == "thinking..." {
+					lastMsg.Content = content
+					lastMsg.UIOnly = false // Now it's real content, not just UI
+				} else {
+					lastMsg.Content += content
+				}
 			}
-			a.updateViewport()
 		}
 	}
+	
+	a.updateViewport()
 }
 
 // handleStreamComplete handles stream completion
 func (a *App) handleStreamComplete(msg StreamCompleteMsg) {
+	a.messagesMutex.Lock()
+	defer a.messagesMutex.Unlock()
+	
 	// Always reset streaming state first
 	a.streaming = false
 	
@@ -630,12 +671,14 @@ func (a *App) handleToolCall(msg ToolCallMsg) {
 	}
 	toolDisplay := fmt.Sprintf("🔧 Calling tool: %s\nArgs: %s", msg.ToolCall.Function.Name, args)
 	
+	a.messagesMutex.Lock()
 	a.messages = append(a.messages, Message{
 		Role:    "assistant",
 		Content: toolDisplay,
 		UIOnly:  true, // This is for UI display only, not part of LLM conversation
 	})
 	a.updateViewport()
+	a.messagesMutex.Unlock()
 
 	// Execute the tool in background
 	go func() {
@@ -678,12 +721,14 @@ func (a *App) handleToolResult(msg ToolResultMsg) {
 	
 	// Add tool result to UI
 	resultDisplay := fmt.Sprintf("📋 Tool result (%s):\n%s", msg.ToolCall.Function.Name, msg.Result)
+	a.messagesMutex.Lock()
 	a.messages = append(a.messages, Message{
 		Role:    "system",
 		Content: resultDisplay,
 		UIOnly:  true, // This is for UI display only, not part of LLM conversation
 	})
 	a.updateViewport()
+	a.messagesMutex.Unlock()
 }
 
 

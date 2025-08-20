@@ -14,9 +14,10 @@ import (
 
 // Streaming message types
 type StreamChunkMsg struct {
-	Content string
-	Error   error
-	Done    bool
+	Content  string
+	Error    error
+	Done     bool
+	Sequence int // Add sequence number for ordering
 }
 
 type ToolCallMsg struct {
@@ -101,6 +102,7 @@ func (c *StreamingLLMClient) streamInBackground(systemPrompt string, messages []
 
 // streamOpenAI handles streaming from OpenAI-compatible APIs
 func (c *StreamingLLMClient) streamOpenAI(messages []OpenAIMessage, mode JerryMode, toolCallAccumulator map[string]*OpenAIToolCall) {
+	sequenceCounter := 0
 	request := OpenAIRequest{
 		Model:       c.Model,
 		Messages:    messages,
@@ -174,9 +176,11 @@ func (c *StreamingLLMClient) streamOpenAI(messages []OpenAIMessage, mode JerryMo
 				// Handle content
 				if delta.Content != "" {
 					streamChan <- StreamChunkMsg{
-						Content: delta.Content,
-						Done:    false,
+						Content:  delta.Content,
+						Done:     false,
+						Sequence: sequenceCounter,
 					}
+					sequenceCounter++
 				}
 				
 				// Handle tool calls - accumulate chunks using proper key strategy
