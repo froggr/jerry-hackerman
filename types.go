@@ -209,13 +209,29 @@ func getSafeTools() []OpenAITool {
 			Type: "function",
 			Function: OpenAIFunctionDef{
 				Name:        "read_file",
-				Description: "Read the contents of a file",
+				Description: "Read file contents with advanced options for line ranges, character limits, or full content",
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
 						"path": map[string]interface{}{
 							"type":        "string",
 							"description": "The file path to read",
+						},
+						"start_line": map[string]interface{}{
+							"type":        "number",
+							"description": "Starting line number (1-based, optional)",
+						},
+						"end_line": map[string]interface{}{
+							"type":        "number", 
+							"description": "Ending line number (1-based, optional)",
+						},
+						"max_chars": map[string]interface{}{
+							"type":        "number",
+							"description": "Maximum characters to return (optional, smart defaults apply)",
+						},
+						"full": map[string]interface{}{
+							"type":        "boolean",
+							"description": "Read entire file regardless of size (optional, default false)",
 						},
 					},
 					"required": []string{"path"},
@@ -269,13 +285,29 @@ func getAllTools() []OpenAITool {
 			Type: "function",
 			Function: OpenAIFunctionDef{
 				Name:        "read_file",
-				Description: "Read the contents of a file",
+				Description: "Read file contents with advanced options for line ranges, character limits, or full content",
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
 						"path": map[string]interface{}{
 							"type":        "string",
 							"description": "The file path to read",
+						},
+						"start_line": map[string]interface{}{
+							"type":        "number",
+							"description": "Starting line number (1-based, optional)",
+						},
+						"end_line": map[string]interface{}{
+							"type":        "number", 
+							"description": "Ending line number (1-based, optional)",
+						},
+						"max_chars": map[string]interface{}{
+							"type":        "number",
+							"description": "Maximum characters to return (optional, smart defaults apply)",
+						},
+						"full": map[string]interface{}{
+							"type":        "boolean",
+							"description": "Read entire file regardless of size (optional, default false)",
 						},
 					},
 					"required": []string{"path"},

@@ -47,7 +47,11 @@ func (te *ToolExecutor) ExecuteTool(tool ToolCall) string {
 
 func (te *ToolExecutor) readFile(argsJSON string) string {
 	var args struct {
-		Path string `json:"path"`
+		Path      string `json:"path"`
+		StartLine int    `json:"start_line,omitempty"`
+		EndLine   int    `json:"end_line,omitempty"`
+		MaxChars  int    `json:"max_chars,omitempty"`
+		Full      bool   `json:"full,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return fmt.Sprintf("Error parsing arguments: %v", err)
@@ -58,11 +62,67 @@ func (te *ToolExecutor) readFile(argsJSON string) string {
 		return fmt.Sprintf("Error reading %s: %v", args.Path, err)
 	}
 
-	result := string(content)
-	if len(result) > 500 {
-		result = result[:500] + "...[truncated]"
+	// Get file size for reporting
+	fileSize := len(content)
+	lines := strings.Split(string(content), "\n")
+	totalLines := len(lines)
+
+	// Handle full file request
+	if args.Full {
+		return fmt.Sprintf("=== %s ===\nFile size: %d bytes, %d lines\n\n%s", 
+			args.Path, fileSize, totalLines, string(content))
 	}
-	return result
+
+	// Handle line range requests
+	if args.StartLine > 0 || args.EndLine > 0 {
+		startLine := args.StartLine
+		if startLine <= 0 {
+			startLine = 1
+		}
+		endLine := args.EndLine
+		if endLine <= 0 || endLine > totalLines {
+			endLine = totalLines
+		}
+
+		if startLine > totalLines {
+			return fmt.Sprintf("Error: start_line %d exceeds file length (%d lines)", startLine, totalLines)
+		}
+
+		// Extract line range (convert to 0-based indexing)
+		startIdx := startLine - 1
+		endIdx := endLine
+		if endIdx > totalLines {
+			endIdx = totalLines
+		}
+
+		selectedLines := lines[startIdx:endIdx]
+		result := strings.Join(selectedLines, "\n")
+		
+		return fmt.Sprintf("=== %s (lines %d-%d of %d) ===\nFile size: %d bytes\n\n%s", 
+			args.Path, startLine, endLine, totalLines, fileSize, result)
+	}
+
+	// Handle character limit (smart default based on file size)
+	maxChars := args.MaxChars
+	if maxChars <= 0 {
+		// Smart defaults based on file size
+		if fileSize <= 2048 {
+			maxChars = fileSize // Show full content for small files
+		} else if fileSize <= 10240 {
+			maxChars = 8000 // Show most of medium files
+		} else {
+			maxChars = 5000 // Show substantial portion of large files
+		}
+	}
+
+	result := string(content)
+	if len(result) > maxChars {
+		result = result[:maxChars] + fmt.Sprintf("\n\n...[truncated - showing %d of %d bytes, %d total lines]\n\nUse read_file with 'start_line'/'end_line' for specific sections or 'full':true for complete file", 
+			maxChars, fileSize, totalLines)
+	}
+
+	return fmt.Sprintf("=== %s ===\nFile size: %d bytes, %d lines\n\n%s", 
+		args.Path, fileSize, totalLines, result)
 }
 
 func (te *ToolExecutor) writeFile(argsJSON string) string {
@@ -115,14 +175,29 @@ func (te *ToolExecutor) listDirectory(argsJSON string) string {
 
 	var items []string
 	for i, entry := range entries {
-		if i >= 20 { // Show more entries than before
+		if i >= 30 { // Show more entries for HACKERMAN
 			items = append(items, fmt.Sprintf("... and %d more items", len(entries)-i))
 			break
 		}
+		
 		if entry.IsDir() {
 			items = append(items, "📁 "+entry.Name()+"/")
 		} else {
-			items = append(items, "📄 "+entry.Name())
+			// Get file info for size
+			size := ""
+			if info, err := entry.Info(); err == nil {
+				fileSize := info.Size()
+				if fileSize < 1024 {
+					size = fmt.Sprintf(" (%dB)", fileSize)
+				} else if fileSize < 1024*1024 {
+					size = fmt.Sprintf(" (%.1fKB)", float64(fileSize)/1024)
+				} else if fileSize < 1024*1024*1024 {
+					size = fmt.Sprintf(" (%.1fMB)", float64(fileSize)/(1024*1024))
+				} else {
+					size = fmt.Sprintf(" (%.1fGB)", float64(fileSize)/(1024*1024*1024))
+				}
+			}
+			items = append(items, "📄 "+entry.Name()+size)
 		}
 	}
 

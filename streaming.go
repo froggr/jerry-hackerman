@@ -14,29 +14,40 @@ import (
 
 // Streaming message types
 type StreamChunkMsg struct {
-	Content  string
-	Error    error
-	Done     bool
-	Sequence int // Add sequence number for ordering
+	Content    string
+	Error      error
+	Done       bool
+	Sequence   int            // Add sequence number for ordering
+	IsToolCall bool           // Indicates if this chunk contains a tool call
+	ToolCall   *OpenAIToolCall // Tool call data if IsToolCall is true
 }
 
 type ToolCallMsg struct {
-	ToolCall OpenAIToolCall
+	ToolCall   *OpenAIToolCall
+	ToolCallID string
+	BatchSize  int  // Total number of tool calls in this batch
+	BatchIndex int  // Index of this tool call in the batch (0-based)
 }
 
 type ToolResultMsg struct {
-	ToolCall OpenAIToolCall
-	Result   string
+	ToolCall   *OpenAIToolCall
+	ToolCallID string
+	Result     string
 }
 
 type StreamCompleteMsg struct {
 	Error error
 }
 
+type ContinueWithToolResultsMsg struct {
+	// Signal to continue conversation after tool results
+}
+
 // Global channels for communication
 var streamChan = make(chan StreamChunkMsg, 100)
 var toolCallChan = make(chan ToolCallMsg, 10)
 var toolResultChan = make(chan ToolResultMsg, 10)
+var continueWithToolsChan = make(chan ContinueWithToolResultsMsg, 1)
 
 // StreamingLLMClient handles streaming responses from LLM providers
 type StreamingLLMClient struct {
@@ -231,12 +242,22 @@ func (c *StreamingLLMClient) streamOpenAI(messages []OpenAIMessage, mode JerryMo
 				if choice.FinishReason != nil && (*choice.FinishReason == "tool_calls" || *choice.FinishReason == "stop") {
 					// Only execute if we have accumulated tool calls
 					if len(toolCallAccumulator) > 0 {
-						// First, store the assistant message with tool calls in conversation
+						// First, collect all valid tool calls
 						var toolCalls []OpenAIToolCall
 						for _, toolCall := range toolCallAccumulator {
 							if toolCall.Function.Name != "" {
 								toolCalls = append(toolCalls, *toolCall)
-								toolCallChan <- ToolCallMsg{ToolCall: *toolCall}
+							}
+						}
+						
+						// Send each tool call with batch information
+						batchSize := len(toolCalls)
+						for i, toolCall := range toolCalls {
+							toolCallChan <- ToolCallMsg{
+								ToolCall:   &toolCall,
+								ToolCallID: toolCall.ID,
+								BatchSize:  batchSize,
+								BatchIndex: i,
 							}
 						}
 						
