@@ -64,11 +64,7 @@ func (a *App) handleStreamChunk(msg StreamChunkMsg) {
 			found := false
 			for i := len(a.messages) - 1; i >= 0; i-- {
 				if a.messages[i].Role == "assistant" && a.messages[i].Streaming {
-					if a.messages[i].Content == "thinking..." {
-						a.messages[i].Content = content
-					} else {
-						a.messages[i].Content += content
-					}
+					a.messages[i].Content += content
 					found = true
 					break
 				}
@@ -94,8 +90,15 @@ func (a *App) handleToolCall(msg ToolCallMsg) {
 		a.toolBatchResults = make(map[string]ToolResultMsg)
 		a.toolBatchExpected = msg.BatchSize
 		
-		// Add the assistant message with ALL tool calls to conversation
-		// We'll collect them as they come in
+		// Add a UI message to show tool calls are starting
+		a.messagesMutex.Lock()
+		a.messages = append(a.messages, Message{
+			Role:    "system",
+			Content: fmt.Sprintf("🔧 Executing %d tool call(s)...", msg.BatchSize),
+			UIOnly:  true,
+		})
+		a.messagesMutex.Unlock()
+		a.updateViewportContent()
 	} else {
 		// Add to current batch
 		a.currentToolBatch = append(a.currentToolBatch, msg)
@@ -116,12 +119,12 @@ func (a *App) handleToolCall(msg ToolCallMsg) {
 		})
 	}
 
-	// Execute the tool
+	// Execute the tool (with app context for permissions)
 	executor := NewToolExecutor()
-	result := executor.ExecuteTool(ToolCall{
+	result := executor.ExecuteToolWithApp(ToolCall{
 		Name: msg.ToolCall.Function.Name,
 		Args: msg.ToolCall.Function.Arguments,
-	})
+	}, a)
 
 	// Send result back through channel
 	toolResultChan <- ToolResultMsg{

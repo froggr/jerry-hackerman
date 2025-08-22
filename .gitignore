@@ -1,0 +1,52 @@
+# Compiled binary
+jerry
+jerry.exe
+
+# Go build artifacts
+*.o
+*.a
+*.so
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of go coverage
+*.out
+
+# Dependency directories
+vendor/
+
+# Go workspace files
+go.work
+go.work.sum
+
+# IDE directories
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak
+*.backup
+*.old
+
+# Config files with secrets (if any)
+.env
+.env.local
+
+# Debug files
+debug
+__debug_bin
+
+# Project-specific
+*.jerry.json.backup

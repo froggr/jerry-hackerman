@@ -2,14 +2,23 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 )
+
+// PermissionRequestMsg is sent when a tool needs permission
+type PermissionRequestMsg struct {
+	ToolName    string
+	Description string
+	Details     string
+}
 
 // HACKERMAN app structure
 type App struct {
@@ -60,9 +69,16 @@ type App struct {
 	slashMenuIndex   int
 	slashMenuFilter  string
 
+	// Spinner for thinking animation
+	spinner spinner.Model
+
 	// Context for canceling operations
 	ctx    context.Context
 	cancel context.CancelFunc
+	
+	// Permission system
+	pendingPermission *PermissionRequest
+	permissionChan    chan bool
 }
 
 // newApp creates a new HACKERMAN app
@@ -96,6 +112,11 @@ func newApp(config Config) *App {
 	// Create LLM client
 	llmClient := NewStreamingLLMClient(config.Provider, config.Model, config.BaseURL, config.APIKey)
 
+	// Create custom hackerman spinner - using the "points" spinner for matrix feel
+	s := spinner.New()
+	s.Spinner = spinner.Points
+	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#00FF41"))
+
 	app := &App{
 		input:            ta,
 		renderer:         renderer,
@@ -117,6 +138,8 @@ func newApp(config Config) *App {
 		showSlashMenu:    false,
 		slashMenuIndex:   0,
 		slashMenuFilter:  "",
+		spinner:          s,
+		permissionChan:   make(chan bool),
 	}
 
 	// Add HACKERMAN welcome message
@@ -129,6 +152,7 @@ func newApp(config Config) *App {
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
 		textarea.Blink,
+		a.spinner.Tick,
 		a.listenForStreamChunks(),
 		a.listenForToolCalls(),
 		a.listenForToolResults(),
@@ -146,7 +170,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.height = msg.Height
 
 		// Responsive height calculation
-		viewportHeight := a.height - 4 // Leave space for input and status
+		viewportHeight := a.height - 7 // Leave more space for input, borders and status
 		if viewportHeight < 3 {
 			viewportHeight = 3 // Minimum usable height
 		}
@@ -178,22 +202,84 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.updateViewportContent()
 
 	case tea.KeyMsg:
-		// Handle special keys first
+		// Handle permission prompts first
+		if a.pendingPermission != nil {
+			switch msg.String() {
+			case "y", "Y":
+				// Approve permission
+				a.permissionChan <- true
+				a.messagesMutex.Lock()
+				a.messages = append(a.messages, Message{
+					Role:    "system",
+					Content: fmt.Sprintf("✅ Permission granted for: %s", a.pendingPermission.ToolName),
+					UIOnly:  true,
+				})
+				a.messagesMutex.Unlock()
+				a.pendingPermission = nil
+				a.updateViewportContent()
+				return a, nil
+			case "n", "N":
+				// Deny permission
+				a.permissionChan <- false
+				a.messagesMutex.Lock()
+				a.messages = append(a.messages, Message{
+					Role:    "system",
+					Content: fmt.Sprintf("❌ Permission denied for: %s", a.pendingPermission.ToolName),
+					UIOnly:  true,
+				})
+				a.messagesMutex.Unlock()
+				a.pendingPermission = nil
+				a.updateViewportContent()
+				return a, nil
+			}
+			// Ignore other keys during permission prompt
+			return a, nil
+		}
+		
+		// Handle special keys
 		switch msg.String() {
 		case "ctrl+c":
 			a.cancel()
 			return a, tea.Quit
 			
 		case "esc":
-			// Cancel slash menu if showing, otherwise quit
+			// Cancel slash menu if showing
 			if a.showSlashMenu {
 				a.showSlashMenu = false
 				a.slashMenuFilter = ""
 				a.slashMenuIndex = 0
 				return a, nil
 			}
-			a.cancel()
-			return a, tea.Quit
+			
+			// Cancel current streaming/request
+			if a.streaming {
+				a.cancel()
+				a.streaming = false
+				
+				// Remove last user message from conversation and put it back in input
+				a.conversationMutex.Lock()
+				if len(a.conversation) > 0 && a.conversation[len(a.conversation)-1].Role == "user" {
+					lastMsg := a.conversation[len(a.conversation)-1]
+					a.conversation = a.conversation[:len(a.conversation)-1]
+					a.input.SetValue(lastMsg.Content)
+				}
+				a.conversationMutex.Unlock()
+				
+				// Add cancel message to UI
+				a.messagesMutex.Lock()
+				a.messages = append(a.messages, Message{
+					Role:    "system",
+					Content: "🚫 Request cancelled. Message restored to input.",
+					UIOnly:  true,
+				})
+				a.messagesMutex.Unlock()
+				
+				a.updateViewportContent()
+				return a, nil
+			}
+			
+			// If not streaming, do nothing (don't quit)
+			return a, nil
 
 		case "tab":
 			// Auto-complete slash command if menu is shown
@@ -256,11 +342,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.updateSlashMenu()
 
 	case StreamChunkMsg:
-		a.handleStreamChunk(msg)
-		// Continue listening for more chunks unless it's done
-		if !msg.Done {
-			cmds = append(cmds, a.listenForStreamChunks())
+		if msg.Done {
+			// Stream is complete
+			if msg.IsToolCall {
+				// This is a completion with tool calls pending
+				// Mark streaming as false but don't clear the assistant message
+				a.streaming = false
+			} else {
+				// Normal completion, convert to StreamCompleteMsg
+				return a.Update(StreamCompleteMsg{Error: msg.Error})
+			}
+		} else {
+			// Handle the chunk normally
+			a.handleStreamChunk(msg)
 		}
+		// Continue listening for more chunks
+		cmds = append(cmds, a.listenForStreamChunks())
 
 	case StreamCompleteMsg:
 		a.handleStreamComplete(msg)
@@ -285,6 +382,47 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Continue listening
 		cmds = append(cmds, a.listenForContinueWithTools())
+	
+	case PermissionRequestMsg:
+		// Display permission prompt
+		a.pendingPermission = &PermissionRequest{
+			ToolName:    msg.ToolName,
+			Description: msg.Description,
+			Details:     msg.Details,
+		}
+		
+		// Add permission prompt to messages
+		a.messagesMutex.Lock()
+		promptContent := fmt.Sprintf(`🔒 PERMISSION REQUEST
+Tool: %s
+Action: %s
+
+%s
+
+Press [Y] to approve or [N] to deny`, msg.ToolName, msg.Description, msg.Details)
+		
+		a.messages = append(a.messages, Message{
+			Role:    "system",
+			Content: promptContent,
+			UIOnly:  true,
+		})
+		a.messagesMutex.Unlock()
+		a.updateViewportContent()
+		return a, nil
+
+	case spinner.TickMsg:
+		// Update spinner
+		var cmd tea.Cmd
+		a.spinner, cmd = a.spinner.Update(msg)
+		
+		// Force a re-render if we're streaming to update the thinking indicator
+		if a.streaming {
+			// This will refresh the spinner animation in the thinking area
+			// No need to update viewport content since spinner is shown above input
+		}
+		
+		// IMPORTANT: Return the command to continue ticking
+		return a, cmd
 
 	default:
 		// Update viewport
@@ -292,6 +430,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.viewport, cmd = a.viewport.Update(msg)
 		if cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		
+		// Update spinner
+		var spinnerCmd tea.Cmd
+		a.spinner, spinnerCmd = a.spinner.Update(msg)
+		if spinnerCmd != nil {
+			cmds = append(cmds, spinnerCmd)
 		}
 	}
 
@@ -309,20 +454,43 @@ func (a *App) View() string {
 
 	// Simple layout
 	chatArea := a.viewport.View()
+	
+	// Show thinking animation above input if streaming
+	var thinkingArea string
+	if a.streaming {
+		thinkingStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#00FF41")).
+			Bold(true).
+			PaddingLeft(2)
+		thinkingArea = thinkingStyle.Render(a.spinner.View() + " JERRY is thinking...")
+	}
+	
 	inputArea := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#00FF41")).
+		BorderForeground(lipgloss.Color("#404040")).
 		Padding(0, 1).
 		Render(a.input.View())
 
 	// HACKERMAN status bar
 	statusBar := a.renderStatusBar()
 
+	// Build layout based on what's visible
+	var components []string
+	components = append(components, chatArea)
+	
+	if thinkingArea != "" {
+		components = append(components, thinkingArea)
+	}
+	
+	components = append(components, inputArea)
+	
 	// Add slash menu if showing
 	if a.showSlashMenu {
 		slashMenu := a.renderSlashMenu()
-		return lipgloss.JoinVertical(lipgloss.Left, chatArea, inputArea, slashMenu, statusBar)
+		components = append(components, slashMenu)
 	}
+	
+	components = append(components, statusBar)
 
-	return lipgloss.JoinVertical(lipgloss.Left, chatArea, inputArea, statusBar)
+	return lipgloss.JoinVertical(lipgloss.Left, components...)
 }

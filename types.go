@@ -38,6 +38,13 @@ const (
 	SafetyYolo   SafetyMode = "yolo"
 )
 
+// PermissionRequest represents a pending permission request
+type PermissionRequest struct {
+	ToolName    string
+	Description string
+	Details     string // Shows diff preview or URL to fetch
+}
+
 type TodoItem struct {
 	ID      int       `json:"id"`
 	Text    string    `json:"text"`
@@ -182,7 +189,7 @@ func getDefaultConfig() Config {
 		Model:           "llama3.2",
 		BaseURL:         "http://localhost:11434",
 		APIKey:          "",
-		MaxContextTokens: 8000,
+		MaxContextTokens: 8192, // Default context size
 	}
 }
 
@@ -276,6 +283,52 @@ func getSafeTools() []OpenAITool {
 				},
 			},
 		},
+		{
+			Type: "function",
+			Function: OpenAIFunctionDef{
+				Name:        "manage_plan",
+				Description: "Manage todo list and track progress on tasks. Actions: add, update, complete, list, summary, remove, clear",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"action": map[string]interface{}{
+							"type":        "string",
+							"description": "Action to perform: add, update, complete, list, summary, remove, clear",
+							"enum":        []string{"add", "update", "complete", "list", "summary", "remove", "clear"},
+						},
+						"id": map[string]interface{}{
+							"type":        "string",
+							"description": "Task ID (for update, complete, remove)",
+						},
+						"title": map[string]interface{}{
+							"type":        "string",
+							"description": "Task title (for add)",
+						},
+						"description": map[string]interface{}{
+							"type":        "string",
+							"description": "Task description (optional)",
+						},
+						"status": map[string]interface{}{
+							"type":        "string",
+							"description": "Task status: pending, in_progress, completed, blocked",
+							"enum":        []string{"pending", "in_progress", "completed", "blocked"},
+						},
+						"priority": map[string]interface{}{
+							"type":        "number",
+							"description": "Priority 1-5 (1=highest, 5=lowest)",
+						},
+						"subtasks": map[string]interface{}{
+							"type":        "array",
+							"description": "List of subtasks",
+							"items": map[string]interface{}{
+								"type": "string",
+							},
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
+		},
 	}
 }
 
@@ -285,7 +338,7 @@ func getAllTools() []OpenAITool {
 			Type: "function",
 			Function: OpenAIFunctionDef{
 				Name:        "read_file",
-				Description: "Read file contents with advanced options for line ranges, character limits, or full content",
+				Description: "Read file contents efficiently with line numbers. Supports line ranges, function extraction (Go), and full file reading",
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -300,6 +353,10 @@ func getAllTools() []OpenAITool {
 						"end_line": map[string]interface{}{
 							"type":        "number", 
 							"description": "Ending line number (1-based, optional)",
+						},
+						"function": map[string]interface{}{
+							"type":        "string",
+							"description": "Function name to extract (Go files only, optional)",
 						},
 						"max_chars": map[string]interface{}{
 							"type":        "number",
@@ -317,8 +374,29 @@ func getAllTools() []OpenAITool {
 		{
 			Type: "function",
 			Function: OpenAIFunctionDef{
+				Name:        "apply_diff",
+				Description: "Apply a unified diff to a file. Much more efficient than write_file for small changes",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"path": map[string]interface{}{
+							"type":        "string",
+							"description": "The file path to apply diff to",
+						},
+						"diff": map[string]interface{}{
+							"type":        "string",
+							"description": "Unified diff format (e.g., '@@ -45,4 +45,8 @@\\n-old line\\n+new line')",
+						},
+					},
+					"required": []string{"path", "diff"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: OpenAIFunctionDef{
 				Name:        "write_file",
-				Description: "Write content to a file",
+				Description: "Write content to a file (use for new files or complete rewrites)",
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -387,6 +465,80 @@ func getAllTools() []OpenAITool {
 						},
 					},
 					"required": []string{"pattern"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: OpenAIFunctionDef{
+				Name:        "manage_plan",
+				Description: "Manage todo list and track progress on tasks. Actions: add, update, complete, list, summary, remove, clear",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"action": map[string]interface{}{
+							"type":        "string",
+							"description": "Action to perform: add, update, complete, list, summary, remove, clear",
+							"enum":        []string{"add", "update", "complete", "list", "summary", "remove", "clear"},
+						},
+						"id": map[string]interface{}{
+							"type":        "string",
+							"description": "Task ID (for update, complete, remove)",
+						},
+						"title": map[string]interface{}{
+							"type":        "string",
+							"description": "Task title (for add)",
+						},
+						"description": map[string]interface{}{
+							"type":        "string",
+							"description": "Task description (optional)",
+						},
+						"status": map[string]interface{}{
+							"type":        "string",
+							"description": "Task status: pending, in_progress, completed, blocked",
+							"enum":        []string{"pending", "in_progress", "completed", "blocked"},
+						},
+						"priority": map[string]interface{}{
+							"type":        "number",
+							"description": "Priority 1-5 (1=highest, 5=lowest)",
+						},
+						"subtasks": map[string]interface{}{
+							"type":        "array",
+							"description": "List of subtasks",
+							"items": map[string]interface{}{
+								"type": "string",
+							},
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: OpenAIFunctionDef{
+				Name:        "fetch_url",
+				Description: "Fetch content from a URL",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"url": map[string]interface{}{
+							"type":        "string",
+							"description": "The URL to fetch",
+						},
+						"headers": map[string]interface{}{
+							"type":        "object",
+							"description": "Optional HTTP headers to send",
+							"additionalProperties": map[string]interface{}{
+								"type": "string",
+							},
+						},
+						"timeout": map[string]interface{}{
+							"type":        "number",
+							"description": "Timeout in seconds (optional, default 30)",
+						},
+					},
+					"required": []string{"url"},
 				},
 			},
 		},

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 )
 
 // handleCommand handles HACKERMAN slash commands
@@ -27,24 +30,75 @@ func (a *App) handleCommand(cmd string) {
 		a.addWelcomeMessage()
 
 	case "debug":
-		// Show conversation history
+		// Show conversation history with accurate token counts
 		a.conversationMutex.Lock()
 		var debugOutput strings.Builder
-		debugOutput.WriteString("🔍 Debug: Conversation History\n")
-		debugOutput.WriteString("================================\n")
+		debugOutput.WriteString("📊 **Conversation Analysis**\n\n")
+		
+		// Track tokens by type
+		userTokens := 0
+		assistantTokens := 0
+		toolResultTokens := 0
+		systemTokens := len(a.getSystemPrompt()) / 4
+		
+		debugOutput.WriteString("### Messages in Context:\n")
 		for i, msg := range a.conversation {
-			debugOutput.WriteString(fmt.Sprintf("[%d] Role: %s\n", i, msg.Role))
-			if len(msg.Content) > 200 {
-				debugOutput.WriteString(fmt.Sprintf("Content: %s...\n", msg.Content[:200]))
-			} else {
-				debugOutput.WriteString(fmt.Sprintf("Content: %s\n", msg.Content))
+			msgChars := len(msg.Content)
+			msgTokens := msgChars / 4
+			
+			// Track by role
+			switch msg.Role {
+			case "user":
+				userTokens += msgTokens
+			case "assistant":
+				assistantTokens += msgTokens
+				// Add tokens for tool calls
+				for _, tc := range msg.ToolCalls {
+					tcTokens := (len(tc.Function.Name) + len(tc.Function.Arguments) + 50) / 4
+					assistantTokens += tcTokens
+				}
+			case "tool":
+				toolResultTokens += msgTokens
+			}
+			
+			// Format output
+			preview := msg.Content
+			if len(preview) > 100 {
+				preview = preview[:100] + "..."
+			}
+			
+			roleEmoji := map[string]string{
+				"user": "👤",
+				"assistant": "🤖",
+				"tool": "🔧",
+				"system": "⚙️",
+			}[msg.Role]
+			
+			debugOutput.WriteString(fmt.Sprintf("%d. %s **%s** (~%d tokens)", 
+				i+1, roleEmoji, msg.Role, msgTokens))
+			
+			if msg.Role == "tool" && msg.ToolCallID != "" {
+				debugOutput.WriteString(fmt.Sprintf(" [%s]", msg.ToolCallID))
 			}
 			if len(msg.ToolCalls) > 0 {
-				debugOutput.WriteString(fmt.Sprintf("Tool Calls: %d\n", len(msg.ToolCalls)))
+				debugOutput.WriteString(fmt.Sprintf(" [%d tool calls]", len(msg.ToolCalls)))
 			}
-			debugOutput.WriteString("---\n")
+			debugOutput.WriteString(fmt.Sprintf("\n   %s\n\n", preview))
 		}
 		a.conversationMutex.Unlock()
+		
+		debugOutput.WriteString("\n### Token Breakdown:\n")
+		debugOutput.WriteString(fmt.Sprintf("- 👤 User messages: **~%d tokens**\n", userTokens))
+		debugOutput.WriteString(fmt.Sprintf("- 🤖 Assistant messages: **~%d tokens**\n", assistantTokens))
+		debugOutput.WriteString(fmt.Sprintf("- 🔧 Tool results: **~%d tokens** ⚠️\n", toolResultTokens))
+		debugOutput.WriteString(fmt.Sprintf("- ⚙️ System prompt: **~%d tokens**\n", systemTokens))
+		debugOutput.WriteString(fmt.Sprintf("\n**📈 Total Context: ~%d tokens**\n", 
+			userTokens + assistantTokens + toolResultTokens + systemTokens))
+		
+		if toolResultTokens > (userTokens + assistantTokens) {
+			debugOutput.WriteString("\n⚠️ **Warning:** Tool results are using more tokens than the actual conversation!\n")
+			debugOutput.WriteString("Consider using more efficient tools or clearing old messages.\n")
+		}
 		
 		a.messagesMutex.Lock()
 		a.messages = append(a.messages, Message{
@@ -73,10 +127,40 @@ func (a *App) handleCommand(cmd string) {
 			a.addSystemMessage("❌ Unknown mode. Use: convo, plan, or hack")
 		}
 
+	case "save":
+		// Save conversation to file for analysis
+		timestamp := time.Now().Format("2006-01-02-15-04-05")
+		filename := fmt.Sprintf("jerry-conversation-%s.json", timestamp)
+		
+		a.conversationMutex.Lock()
+		data, err := json.MarshalIndent(a.conversation, "", "  ")
+		a.conversationMutex.Unlock()
+		
+		if err != nil {
+			a.addSystemMessage(fmt.Sprintf("❌ Failed to save: %v", err))
+		} else {
+			if err := os.WriteFile(filename, data, 0644); err != nil {
+				a.addSystemMessage(fmt.Sprintf("❌ Failed to write: %v", err))
+			} else {
+				// Calculate size
+				fileInfo, _ := os.Stat(filename)
+				size := fileInfo.Size()
+				sizeStr := fmt.Sprintf("%d bytes", size)
+				if size > 1024*1024 {
+					sizeStr = fmt.Sprintf("%.2f MB", float64(size)/(1024*1024))
+				} else if size > 1024 {
+					sizeStr = fmt.Sprintf("%.2f KB", float64(size)/1024)
+				}
+				
+				a.addSystemMessage(fmt.Sprintf("✅ Conversation saved to: **%s** (%s)\nUse this file to analyze token usage offline.", filename, sizeStr))
+			}
+		}
+
 	case "help":
 		helpText := `🔥 HACKERMAN Commands:
 /help - Show this help
-/debug - Show conversation history
+/debug - Show token usage breakdown
+/save - Save conversation to JSON file
 /mode <convo|plan|hack> - Switch modes  
 /config - Configuration management
 /yolo - Enable YOLO mode (no safety)
@@ -254,7 +338,8 @@ func getSlashCommands() []SlashCommand {
 		// Core commands
 		{Name: "help", Description: "Show help and available commands", Usage: "/help", Category: "Core"},
 		{Name: "clear", Description: "Clear chat history", Usage: "/clear", Category: "Core"},
-		{Name: "debug", Description: "Show conversation history for debugging", Usage: "/debug", Category: "Core"},
+		{Name: "debug", Description: "Show token usage breakdown", Usage: "/debug", Category: "Core"},
+		{Name: "save", Description: "Save conversation to JSON file", Usage: "/save", Category: "Core"},
 		
 		// Mode commands
 		{Name: "mode", Description: "Switch between conversation modes", Usage: "/mode <convo|plan|hack>", Category: "Mode"},

@@ -113,15 +113,7 @@ func (a *App) processUserInput() (string, bool) {
 		Content: userMessage,
 	})
 	
-	// Add "thinking..." message
-	a.messagesMutex.Lock()
-	a.messages = append(a.messages, Message{
-		Role:      "assistant",
-		Content:   "thinking...",
-		Streaming: true,
-	})
-	a.messagesMutex.Unlock()
-	
+	// Don't add thinking message - it's shown above input now
 	a.streaming = true
 	// Reset chunk ordering for new stream
 	a.chunkBuffer = make(map[int]string)

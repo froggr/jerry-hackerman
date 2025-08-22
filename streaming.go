@@ -244,26 +244,58 @@ func (c *StreamingLLMClient) streamOpenAI(messages []OpenAIMessage, mode JerryMo
 					if len(toolCallAccumulator) > 0 {
 						// First, collect all valid tool calls
 						var toolCalls []OpenAIToolCall
+						var invalidTools []string
 						for _, toolCall := range toolCallAccumulator {
+							// Validate tool call has both name AND arguments
 							if toolCall.Function.Name != "" {
-								toolCalls = append(toolCalls, *toolCall)
+								if toolCall.Function.Arguments == "" || !isValidJSON(toolCall.Function.Arguments) {
+									// Track invalid tool calls for error reporting
+									invalidTools = append(invalidTools, fmt.Sprintf("%s (empty/invalid args)", toolCall.Function.Name))
+								} else {
+									toolCalls = append(toolCalls, *toolCall)
+								}
 							}
 						}
 						
-						// Send each tool call with batch information
-						batchSize := len(toolCalls)
-						for i, toolCall := range toolCalls {
-							toolCallChan <- ToolCallMsg{
-								ToolCall:   &toolCall,
-								ToolCallID: toolCall.ID,
-								BatchSize:  batchSize,
-								BatchIndex: i,
+						// Report invalid tools if any
+						if len(invalidTools) > 0 {
+							streamChan <- StreamChunkMsg{
+								Content: fmt.Sprintf("\n⚠️ Warning: Skipped invalid tool calls: %s\n", strings.Join(invalidTools, ", ")),
+								Done: false,
 							}
 						}
 						
+						// Only proceed if we have valid tool calls
+						if len(toolCalls) > 0 {
+							// Send a special message indicating stream is done with tool calls
+							streamChan <- StreamChunkMsg{
+								Done: true,
+								IsToolCall: true,
+							}
+							
+							// THEN send each tool call with batch information
+							batchSize := len(toolCalls)
+							for i, toolCall := range toolCalls {
+								toolCallChan <- ToolCallMsg{
+									ToolCall:   &toolCall,
+									ToolCallID: toolCall.ID,
+									BatchSize:  batchSize,
+									BatchIndex: i,
+								}
+							}
+						} else {
+							// No valid tool calls, just complete the stream
+							streamChan <- StreamChunkMsg{
+								Done: true,
+								IsToolCall: false,
+							}
+						}
 						
 						// Clear the accumulator for this request
 						toolCallAccumulator = make(map[string]*OpenAIToolCall)
+						
+						// Return early since we've handled the completion
+						return
 					}
 				}
 			}
